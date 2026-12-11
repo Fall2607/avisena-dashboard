@@ -1,0 +1,130 @@
+WITH base_igd_patients AS (
+    -- 1. Kunci populasi invoice PAID 1 bulan (1.536 pasien)
+    SELECT 
+        emr.id AS emr_episode_id,
+        emr.register_no,
+        emr.patient_id,
+        emr.created_at AS emr_created_at,
+        CASE 
+            WHEN emr.register_no LIKE 'INP/%' AND inp.receive_via = 'er' THEN 'Naik Ranap'
+            ELSE 'Pulang'
+        END AS status_akhir
+    FROM invoices
+    JOIN emr_episodes emr 
+        ON emr.id = invoices.emr_episode_id 
+        AND emr.deleted_at IS NULL
+    LEFT JOIN ers 
+        ON ers.emr_episode_id = emr.id 
+        AND ers.deleted_at IS NULL
+    LEFT JOIN inpatients inp 
+        ON inp.emr_episode_id = emr.id 
+        AND inp.deleted_at IS NULL
+    WHERE invoices.deleted_at IS NULL
+      AND invoices.status = 'PAID'
+      AND {{periode_invoice}}
+      AND (
+          (emr.register_no LIKE 'AER/%' AND ers.is_inpatient = 'f')
+          OR 
+          (emr.register_no LIKE 'INP/%' AND inp.receive_via = 'er')
+      )
+    GROUP BY 
+        emr.id, 
+        emr.register_no, 
+        emr.patient_id,
+        emr.created_at,
+        CASE 
+            WHEN emr.register_no LIKE 'INP/%' AND inp.receive_via = 'er' THEN 'Naik Ranap'
+            ELSE 'Pulang'
+        END
+),
+
+resolved_aer_episodes AS (
+    -- 2. Trace back pasien Ranap ke episode AER IGD (hanya dieksekusi jika INP)
+    SELECT 
+        bip.*,
+        COALESCE(
+            CASE WHEN bip.register_no LIKE 'AER/%' THEN bip.emr_episode_id ELSE aer_ref.id END,
+            bip.emr_episode_id
+        ) AS target_episode_id
+    FROM base_igd_patients bip
+    LEFT JOIN LATERAL (
+        SELECT aer_emr.id
+        FROM emr_episodes aer_emr
+        WHERE bip.register_no LIKE 'INP/%'
+          AND aer_emr.patient_id = bip.patient_id
+          AND aer_emr.register_no LIKE 'AER/%'
+          AND aer_emr.deleted_at IS NULL
+          AND aer_emr.created_at <= bip.emr_created_at + INTERVAL '1 day'
+        ORDER BY aer_emr.created_at DESC
+        LIMIT 1
+    ) aer_ref ON true
+),
+
+all_notes AS (
+    -- 3. Kumpulkan catatan medis sekaligus dalam satu batch scan (bukan loop 1.536x)
+    SELECT 
+        rae.emr_episode_id,
+        n.created_by,
+        n.created_at
+    FROM resolved_aer_episodes rae
+    JOIN integrated_notes n 
+        ON n.emr_episode_id = rae.target_episode_id 
+       AND n.deleted_at IS NULL 
+       AND n.created_by IS NOT NULL
+
+    UNION ALL
+
+    SELECT 
+        rae.emr_episode_id,
+        a.created_by,
+        a.created_at
+    FROM resolved_aer_episodes rae
+    JOIN anamnesas a 
+        ON a.emr_episode_id = rae.target_episode_id 
+       AND a.deleted_at IS NULL 
+       AND a.created_by IS NOT NULL
+),
+
+best_staff AS (
+    -- 4. Pilih 1 petugas terbaik per episode via memori (Dokter > Perawat > Waktu Input)
+    SELECT DISTINCT ON (an.emr_episode_id)
+        an.emr_episode_id,
+        emp.name,
+        prof.name AS profesi
+    FROM all_notes an
+    JOIN vw_masterdata_employees emp 
+        ON emp.id = an.created_by 
+       AND emp.deleted_at IS NULL
+    LEFT JOIN vw_masterdata_professions prof 
+        ON prof.id = emp.profession_id 
+       AND prof.deleted_at IS NULL
+    ORDER BY 
+        an.emr_episode_id,
+        CASE 
+            WHEN (prof.name ILIKE 'Sp.%' OR prof.name ILIKE 'DOKTER%') THEN 1
+            ELSE 2 
+        END ASC,
+        an.created_at ASC
+)
+
+-- 5. Rekapitulasi Akhir (Tepat 1.536 Pasien)
+SELECT
+    COALESCE(bs.name, 'Belum Terisi') AS "Nama DPJP / Petugas IGD",
+    COALESCE(bs.profesi, '-') AS "Profesi",
+    COUNT(DISTINCT rae.emr_episode_id) AS "Total Pasien Ditangani",
+    COUNT(DISTINCT CASE WHEN rae.status_akhir = 'Pulang' THEN rae.emr_episode_id END) AS "Pasien Pulang",
+    COUNT(DISTINCT CASE WHEN rae.status_akhir = 'Naik Ranap' THEN rae.emr_episode_id END) AS "Pasien Naik Ranap",
+    ROUND(
+        (
+            COUNT(DISTINCT CASE WHEN rae.status_akhir = 'Naik Ranap' THEN rae.emr_episode_id END)::numeric 
+            / NULLIF(COUNT(DISTINCT rae.emr_episode_id), 0)
+        ) * 100, 
+        1
+    ) AS "Rasio Naik Ranap (%)"
+
+FROM resolved_aer_episodes rae
+LEFT JOIN best_staff bs 
+    ON bs.emr_episode_id = rae.emr_episode_id
+
+GROUP BY bs.name, bs.profesi
+ORDER BY "Total Pasien Ditangani" DESC;

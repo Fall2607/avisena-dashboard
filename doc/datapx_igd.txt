@@ -1,0 +1,89 @@
+SELECT
+    p.mr_no AS "NRM",
+    p.full_name AS "Nama Pasien",
+    emr.register_no AS "No Registrasi",
+    invoices.invoice_no AS "No Invoice",
+    
+    -- DPJP Dokter Pertama IGD
+    COALESCE(dpjp.name, 'Dokter Jaga / Belum Terisi') AS "DPJP",
+    
+    -- Penjamin
+    CASE 
+        WHEN part.company_name IS NOT NULL AND part.company_name <> '' 
+        THEN part.company_name 
+        ELSE 'Umum/Pribadi' 
+    END AS "Penjamin",
+
+    -- Nilai Sales
+    invoices.sub_total + invoices.service_fee_amount AS "Total Tarif RS"
+
+FROM invoices
+
+-- 1. Kunci invoice IGD
+JOIN emr_episodes emr
+    ON emr.id = invoices.emr_episode_id
+    AND emr.deleted_at IS NULL
+    AND emr.register_no LIKE 'AER/%'
+
+-- 2. Kunci pasien IGD murni (tidak naik rawat inap)
+JOIN ers
+    ON ers.emr_episode_id = emr.id
+    AND ers.deleted_at IS NULL
+    AND ers.is_inpatient = 'f'
+
+-- 3. Data Pasien
+JOIN patients p
+    ON p.id = emr.patient_id
+    AND p.deleted_at IS NULL
+
+-- 4. DPJP Pertama via Catatan Medis (Integrated Notes / Anamnesis)
+LEFT JOIN LATERAL (
+    SELECT notes.created_by AS doctor_id
+    FROM (
+        SELECT n.created_by, n.created_at
+        FROM integrated_notes n
+        WHERE n.emr_episode_id = emr.id
+          AND n.deleted_at IS NULL 
+          AND n.created_by IS NOT NULL
+        UNION ALL
+        SELECT a.created_by, a.created_at
+        FROM anamnesas a
+        WHERE a.emr_episode_id = emr.id
+          AND a.deleted_at IS NULL 
+          AND a.created_by IS NOT NULL
+    ) notes
+    JOIN vw_masterdata_employees emp
+        ON emp.id = notes.created_by
+        AND emp.deleted_at IS NULL
+    JOIN vw_masterdata_professions prof
+        ON prof.id = emp.profession_id
+        AND prof.deleted_at IS NULL
+        AND (prof.name ILIKE 'Sp.%' OR prof.name ILIKE 'DOKTER%')
+    ORDER BY notes.created_at ASC
+    LIMIT 1
+) igd_doc ON true
+
+-- 5. Master Data Karyawan Dokter
+LEFT JOIN vw_masterdata_employees dpjp
+    ON dpjp.id = igd_doc.doctor_id
+
+-- 6. Penjamin / Asuransi
+LEFT JOIN LATERAL (
+    SELECT patient_insurer_id
+    FROM vw_emr_insurers
+    WHERE emr_episode_id = emr.id
+    LIMIT 1
+) emr_ins ON true
+
+LEFT JOIN patient_insurers ins
+    ON ins.id = emr_ins.patient_insurer_id
+
+LEFT JOIN vw_masterdata_company_partners part
+    ON part.id = ins.company_partner_id
+
+WHERE
+    invoices.deleted_at IS NULL
+    AND invoices.status = 'PAID'
+    AND {{periode_invoice}}
+
+ORDER BY invoices.created_at ASC;

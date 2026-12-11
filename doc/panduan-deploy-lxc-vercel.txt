@@ -1,0 +1,122 @@
+================================================================================
+PANDUAN DEPLOYMENT: BACKEND DI PROXMOX LXC + FRONTEND DI VERCEL
+(Tanpa VPN, dengan Cron Laporan Cut-Off Harian 23:59 WIB)
+================================================================================
+
+CATATAN PENTING TENTANG HOST: avisena-db-ha.database.svc
+--------------------------------------------------------------------------------
+Nama host "avisena-db-ha.database.svc" adalah DNS internal cluster Kubernetes
+(format: <nama-service>.<namespace>.svc).
+
+1. Jika aplikasi dijalankan SEBAGAI POD di dalam cluster Kubernetes yang sama,
+   nama "avisena-db-ha.database.svc" otomatis ter-resolve tanpa setting tambahan.
+2. Jika aplikasi dijalankan di PROXMOX LXC (di luar Kubernetes), cek dulu dari
+   terminal LXC apakah LXC sudah terhubung ke jaringan & DNS cluster K8s:
+
+     getent hosts avisena-db-ha.database.svc
+     nc -zv avisena-db-ha.database.svc 5432
+
+   * Jika berhasil (Connected): langsung pakai DB_HOST=avisena-db-ha.database.svc.
+   * Jika "Name or service not known": artinya LXC belum memakai CoreDNS K8s.
+     Solusinya:
+     a) Minta IP internal MetalLB / NodePort Postgres di jaringan Proxmox
+        (misal 192.168.1.72 atau IP VIP HA cluster), lalu isi ke DB_HOST, ATAU
+     b) Tambahkan IP DNS internal cluster K8s ke /etc/resolv.conf di LXC, ATAU
+     c) Deploy container apps/api langsung ke cluster K8s yang sama.
+
+================================================================================
+BAGIAN 1 — SETUP BACKEND (apps/api) DI PROXMOX LXC (UBUNTU / DEBIAN)
+================================================================================
+
+1. Update OS & install Node.js 22 LTS + pnpm + git:
+   sudo apt update && sudo apt install -y curl git
+   curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+   sudo apt install -y nodejs
+   npm install -g pnpm pm2
+
+2. Clone repository & install dependencies:
+   cd /opt
+   git clone <URL_REPO_ANDA> avisena-dashboard
+   cd avisena-dashboard
+   pnpm install
+
+3. Build shared & backend API:
+   pnpm --filter @avisena/api build
+
+4. Buat & sesuaikan file environment apps/api/.env:
+   nano apps/api/.env
+
+   Isi dengan konfigurasi berikut:
+   ----------------------------------------
+   PORT=4000
+   CORS_ORIGIN=https://<NAMA-PROJECT-VERCEL-ANDA>.vercel.app
+
+   DB_HOST=avisena-db-ha.database.svc
+   DB_PORT=5432
+   DB_USER=simrs_readonly
+   DB_PASSWORD=QPSx54gP6cxATgpAbJtkYSL9zrtVYhMg
+   DB_EMR_NAME=sirs_emr
+   DB_MASTER_NAME=sirs_masterdata
+   DB_BPJS_NAME=sirs_bpjs
+
+   SMTP_HOST=smtp.gmail.com
+   SMTP_PORT=465
+   SMTP_SECURE=true
+   SMTP_USER=naufal.habib@avisenahospitals.com
+   SMTP_PASS=aldj utmb gkjv lepz
+
+   REPORT_CRON_ENABLED=true
+   REPORT_CRON_EXPRESSION=59 23 * * *
+   REPORT_CRON_TZ=Asia/Jakarta
+   REPORT_CRON_RECIPIENTS=antiono.ishak@avisenahospitals.com,lia.elsis@avisenahospitals.com,ayu.junita@avisenahospitals.com,mochajitriwibowo@gmail.com,shinta.viaa@gmail.com
+   ----------------------------------------
+
+5. Jalankan dengan PM2 (agar hidup 24/7 & cron 23:59 WIB otomatis jalan):
+   cd /opt/avisena-dashboard/apps/api
+   pm2 start "node --experimental-strip-types dist/index.js" --name avisena-api
+   pm2 save
+   pm2 startup
+
+6. Verifikasi API & Scheduler dari terminal LXC:
+   pm2 logs avisena-api
+   (Pastikan muncul: "[Scheduler] Aktif — Laporan cut-off dijadwalkan setiap 59 23 * * * (Asia/Jakarta)")
+   curl http://localhost:4000/health
+
+   * Uji kirim laporan cut-off manual (opsional):
+     curl -X POST http://localhost:4000/api/dashboard/report/trigger-cutoff
+
+================================================================================
+BAGIAN 2 — EKSPOS BACKEND KE HTTPS (AGAR BISA DIAKSES VERCEL)
+================================================================================
+Karena Vercel berjalan di HTTPS, browser memblokir koneksi dari Vercel ke HTTP
+biasa. Anda punya 2 pilihan paling mudah di Proxmox LXC:
+
+OPSI A (Paling Praktis, Tanpa Buka Port Router): Cloudflare Tunnel
+  - Install cloudflared di LXC
+  - Arahkan subdomain misal: https://api-dashboard.avisenahospitals.com
+    ke http://localhost:4000
+
+OPSI B (Jika punya IP Publik & Domain sendiri): Nginx + Certbot SSL
+  sudo apt install -y nginx certbot python3-certbot-nginx
+  Buat server block Nginx proxy_pass ke http://127.0.0.1:4000, lalu jalankan:
+  sudo certbot --nginx -d api-dashboard.avisenahospitals.com
+
+================================================================================
+BAGIAN 3 — DEPLOY FRONTEND (apps/web) KE VERCEL
+================================================================================
+1. Push seluruh kode monorepo ke GitHub / GitLab.
+2. Buka https://vercel.com -> Add New Project -> Import repository.
+3. Pada bagian Configure Project:
+   - Framework Preset : Next.js
+   - Root Directory   : apps/web   (PENTING!)
+   - Install Command  : (biarkan default / pnpm install)
+   - Build Command    : (biarkan default / next build)
+4. Tambahkan Environment Variable di Vercel:
+   - Name  : NEXT_PUBLIC_API_URL
+   - Value : https://api-dashboard.avisenahospitals.com
+5. Klik Deploy.
+6. Setelah Vercel memberi URL production (misal https://avisena-dashboard.vercel.app),
+   pastikan CORS_ORIGIN di apps/api/.env pada LXC sudah diisi URL tersebut lalu
+   restart PM2:
+     pm2 restart avisena-api
+================================================================================

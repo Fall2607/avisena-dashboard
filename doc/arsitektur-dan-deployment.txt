@@ -1,0 +1,93 @@
+================================================================================
+AVISENA MANAGEMENT DASHBOARD - ARSITEKTUR, TECH STACK & PANDUAN DEPLOYMENT
+================================================================================
+
+1. STRUKTUR MONOREPO
+--------------------------------------------------------------------------------
+Repositori ini menggunakan pnpm workspaces + Turborepo untuk memisahkan
+Backend, Frontend, dan Shared Contract dalam satu repo:
+
+  avisena-dashboard/
+  ├── apps/
+  │   ├── api/          -> Backend REST API (Hono + Node.js + TypeScript)
+  │   └── web/          -> Frontend Dashboard (Next.js App Router + TypeScript)
+  ├── packages/
+  │   └── shared/       -> Shared Zod schemas & TypeScript types (@avisena/shared)
+  └── doc/              -> Dokumentasi & referensi query SQL
+
+2. RINGKASAN TECH STACK
+--------------------------------------------------------------------------------
+A. Shared Package (packages/shared)
+   - TypeScript + Zod
+   - Menyimpan skema validasi query filter (tanggal, unitId, doctorId, insurerId)
+     serta tipe response JSON agar Backend dan Frontend selalu sinkron.
+
+B. Backend (apps/api)
+   - Framework    : Hono (@hono/node-server) - ringan, cepat, TypeScript-native
+   - Validasi     : @hono/zod-validator
+   - DB Driver    : postgres (postgres.js) - koneksi pool read-only ke PostgreSQL
+   - Database     : PostgreSQL 192.168.1.72:5432 (user: simrs_readonly)
+                    * sirs_emr        (data transaksi EMR, kunjungan, billing)
+                    * sirs_masterdata (data master unit/poli, bed, dokter, penjamin)
+                    * sirs_bpjs       (data antrean/BPJS)
+   - Zona Waktu   : Semua filter & agregasi harian dikonversi ke WIB (Asia/Jakarta, UTC+7)
+
+C. Frontend (apps/web)
+   - Framework    : Next.js 15 (App Router) + React 19 + TypeScript
+   - Styling & UI : Tailwind CSS v4 + komponen bergaya shadcn/ui + Lucide Icons
+   - Visualisasi  : Recharts (AreaChart, BarChart)
+   - Data Fetching: TanStack Query (React Query) untuk caching & filter reaktif
+   - Halaman      :
+     * /          -> Ringkasan Eksekutif (Overview seluruh layanan + Total Tarif RS)
+     * /rajal     -> Dashboard Rawat Jalan (termasuk deteksi MJKN + Online)
+     * /ranap     -> Dashboard Rawat Inap (BOR tanpa GARNET 3.5 Transit, ALOS)
+     * /igd       -> Dashboard IGD
+     * /login     -> Tampilan UI Login (siap dihubungkan ke API Login eksternal)
+
+3. ATURAN BISNIS UTAMA YANG DITERAPKAN
+--------------------------------------------------------------------------------
+- Total Tarif RS  : invoices.sub_total + invoices.service_fee_amount (status PAID)
+- Tanggal Efektif Pendapatan:
+  * Rajal (OUT/%) & IGD (AER/%) khusus BPJS -> Tanggal kunjungan/registrasi
+  * Rawat Inap (INP/%) semua penjamin       -> Tanggal checkout (jika berbeda dg invoice)
+  * Rajal/IGD Non-BPJS & layanan lain       -> Tanggal invoice dibuat
+- BOR (Bed Occupancy Rate):
+  * Ruangan "GARNET 3.5 (Transit)" dikecualikan dari total bed & pembagi BOR.
+- Registrasi Online / MJKN (Rajal):
+  * Menghitung is_online_registration = true ATAU mjkn_kode_poli IS NOT NULL.
+
+4. RENCANA DEPLOYMENT: BACKEND DI PROXMOX + FRONTEND DI VERCEL
+--------------------------------------------------------------------------------
+Apakah arsitektur ini OKE?
+YA, SANGAT OKE & DIREKOMENDASIKAN.
+Alasan utamanya:
+- Backend (apps/api) berada di jaringan lokal rumah sakit (VM/LXC Proxmox),
+  sehingga akses ke database PostgreSQL 192.168.1.72:5432 tetap cepat dan aman
+  di dalam LAN tanpa perlu membuka port PostgreSQL ke internet publik.
+- Frontend (apps/web) di Vercel mendapatkan CDN global, auto-deploy dari Git,
+  dan performa UI yang optimal.
+
+Hal Penting yang Perlu Disiapkan Saat Deploy:
+1. HTTPS untuk Backend di Proxmox (Wajib)
+   - Vercel berjalan di HTTPS. Browser akan memblokir request jika Frontend HTTPS
+     memanggil Backend HTTP biasa (Mixed Content Error).
+   - Solusi: Pasang Reverse Proxy ber-SSL (Nginx + Certbot, Caddy, atau
+     Cloudflare Tunnel) di depan apps/api (port 4000), misal menjadi:
+     https://api-dashboard.domainrs.com
+
+2. Konfigurasi Environment Variable
+   - Di Proxmox (apps/api/.env):
+     * PORT=4000
+     * CORS_ORIGIN=https://nama-project-anda.vercel.app
+     * DB_HOST=192.168.1.72 (dan kredensial DB lainnya)
+   - Di Vercel (Project Settings):
+     * Root Directory   : apps/web
+     * Install Command  : pnpm install (dijalankan dari root monorepo otomatis oleh Vercel)
+     * Env Variable     : NEXT_PUBLIC_API_URL=https://api-dashboard.domainrs.com
+
+3. Keamanan API Publik
+   - Karena Frontend di browser akan memanggil API Backend lewat internet,
+     pastikan setelah API Login eksternal Anda terintegrasi, tambahkan
+     middleware autentikasi (misalnya verifikasi JWT / Bearer Token) di
+     apps/api agar data dashboard tidak bisa diakses tanpa login.
+================================================================================

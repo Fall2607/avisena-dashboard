@@ -1,0 +1,199 @@
+WITH inv_detail AS MATERIALIZED (
+    SELECT
+        invoice_id,
+        SUM(price) FILTER (WHERE category IN ('item','surgeryItem')) AS item,
+        SUM(price) FILTER (WHERE category = 'medicalSupport') AS lab_rad,
+        SUM(price) FILTER (
+            WHERE category = 'action'
+            AND name <> 'Makan (Gizi)'
+            AND (unit_id <> 'a34bba35-2f7a-47fb-a139-03103f33a3df' OR unit_id IS NULL)
+        ) AS tindakan,
+        SUM(price) FILTER (
+            WHERE category = 'action'
+            AND name = 'Makan (Gizi)'
+        ) AS gizi,
+        SUM(price) FILTER (
+            WHERE category = 'action'
+            AND name <> 'Makan (Gizi)'
+            AND unit_id = 'a34bba35-2f7a-47fb-a139-03103f33a3df'
+        ) AS densus,
+        SUM(price) FILTER (WHERE category = 'surgery') AS surgery,
+        SUM(price) FILTER (WHERE category = 'room') AS room,
+        SUM(cover_amount) FILTER (WHERE category = 'serviceFee') AS fee_ranap,
+        SUM(discount_amount) AS detail_discount
+    FROM invoice_details
+    WHERE invoice_id IN (
+        SELECT id FROM invoices
+        WHERE deleted_at IS NULL
+          AND status = 'PAID'
+          AND created_at >= {{tanggal_invoice_start}}
+          AND created_at < {{tanggal_invoice_end}} + interval '1 day'
+    )
+    GROUP BY invoice_id
+),
+
+payment_summary AS MATERIALIZED (
+    SELECT
+        emr_episode_id,
+        SUM(amount) FILTER (WHERE type = '15') AS bca,
+        SUM(amount) FILTER (WHERE type = '20') AS bni,
+        SUM(amount) FILTER (WHERE type IN ('16','17')) AS bsi,
+        SUM(amount) FILTER (WHERE type IN ('11','12','13','14')) AS mandiri,
+        SUM(amount) FILTER (WHERE type IN ('18','19')) AS nagari,
+        SUM(amount) FILTER (WHERE type = '9') AS cash
+    FROM customer_payments
+    WHERE deleted_at IS NULL
+      AND emr_episode_id IN (
+          SELECT emr_episode_id FROM invoices
+          WHERE deleted_at IS NULL
+            AND status = 'PAID'
+            AND created_at >= {{tanggal_invoice_start}}
+            AND created_at < {{tanggal_invoice_end}} + interval '1 day'
+      )
+    GROUP BY emr_episode_id
+),
+
+aer_episodes AS (
+    SELECT emr.id AS emr_episode_id
+    FROM emr_episodes emr
+    JOIN invoices inv
+        ON inv.emr_episode_id = emr.id
+        AND inv.deleted_at IS NULL
+        AND inv.status = 'PAID'
+        AND inv.created_at >= {{tanggal_invoice_start}}
+        AND inv.created_at < {{tanggal_invoice_end}} + interval '1 day'
+    WHERE emr.register_no LIKE 'AER/%'
+),
+
+igd_first_doctor AS (
+    SELECT DISTINCT ON (notes.emr_episode_id)
+        notes.emr_episode_id,
+        notes.created_by AS doctor_id
+    FROM (
+        SELECT n.emr_episode_id, n.created_by, n.created_at
+        FROM integrated_notes n
+        JOIN aer_episodes ae ON ae.emr_episode_id = n.emr_episode_id
+        WHERE n.deleted_at IS NULL AND n.created_by IS NOT NULL
+        UNION ALL
+        SELECT a.emr_episode_id, a.created_by, a.created_at
+        FROM anamnesas a
+        JOIN aer_episodes ae ON ae.emr_episode_id = a.emr_episode_id
+        WHERE a.deleted_at IS NULL AND a.created_by IS NOT NULL
+    ) notes
+    JOIN vw_masterdata_employees emp
+        ON emp.id = notes.created_by
+        AND emp.deleted_at IS NULL
+    JOIN vw_masterdata_professions prof
+        ON prof.id = emp.profession_id
+        AND prof.deleted_at IS NULL
+        AND (prof.name ILIKE 'Sp.%' OR prof.name ILIKE 'DOKTER%')
+    ORDER BY notes.emr_episode_id, notes.created_at ASC
+)
+
+SELECT
+    DATE(inv.created_at) AS "Tanggal",
+    inv.invoice_no AS "No. Invoice",
+    CASE
+        WHEN emr.register_no LIKE 'OUT/%' THEN 'Rawat Jalan'
+        WHEN emr.register_no LIKE 'INP/%' THEN 'Rawat Inap'
+        WHEN emr.register_no LIKE 'AER/%' THEN 'IGD'
+        WHEN emr.register_no LIKE 'MCS/%' THEN 'Penunjang Medis'
+        WHEN emr.register_no LIKE 'PCY/%' THEN 'Farmasi'
+        WHEN emr.register_no LIKE 'SRU/%' THEN 'Bedah'
+    END AS "Service",
+    unit_ref.name AS "Unit",                                          -- BARU
+    inv.cashier_name AS "Nama Kasir",
+    emr.register_no AS "No Registrasi",
+    emr.id,
+    p.full_name AS "Nama Pasien",
+    p.mr_no AS "NRM",
+    COALESCE(part.company_name, 'Umum/Pribadi') AS "Guarantor",
+    dpjp_emp.name AS "DPJP",                                          -- BARU
+    CASE
+        WHEN emr.register_no LIKE 'INP/%' THEN 0
+        ELSE COALESCE(d.tindakan,0)
+    END AS "Tindakan",
+    COALESCE(d.item,0) AS "Item",
+    CASE
+        WHEN emr.register_no LIKE 'INP/%'
+        THEN COALESCE(d.room,0)
+             + COALESCE(d.gizi,0)
+             + COALESCE(d.tindakan,0)
+        ELSE 0
+    END AS "Rawat Inap",
+    COALESCE(d.lab_rad,0) AS "Lab/Rad",
+    COALESCE(d.surgery,0) + COALESCE(d.densus,0) AS "Densus",
+    COALESCE(d.fee_ranap,0) AS "Fee Ranap",
+    COALESCE(pay.bca,0) AS "BCA",
+    COALESCE(pay.bni,0) AS "BNI",
+    COALESCE(pay.bsi,0) AS "BSI",
+    COALESCE(pay.mandiri,0) AS "MANDIRI",
+    COALESCE(pay.nagari,0) AS "NAGARI",
+    COALESCE(pay.cash,0) AS "Cash",
+    inv.discount_amount + COALESCE(d.detail_discount,0) AS "Discount",
+    (
+        inv.sub_total
+        + inv.service_fee_amount
+        - inv.total
+        - inv.deposit_amount
+        - inv.discount_amount
+        - COALESCE(d.detail_discount,0)
+    ) AS "Total Cover (Piutang)",
+    inv.sub_total + inv.service_fee_amount AS "Total Tarif RS"
+
+FROM emr_episodes emr
+JOIN patients p
+    ON p.id = emr.patient_id
+    AND p.deleted_at IS NULL
+
+JOIN invoices inv
+    ON inv.emr_episode_id = emr.id
+    AND inv.deleted_at IS NULL
+    AND inv.status = 'PAID'
+
+LEFT JOIN inv_detail d
+    ON d.invoice_id = inv.id
+
+LEFT JOIN payment_summary pay
+    ON pay.emr_episode_id = emr.id
+
+LEFT JOIN LATERAL (
+    SELECT patient_insurer_id
+    FROM vw_emr_insurers
+    WHERE emr_episode_id = emr.id
+) emr_ins ON true
+
+LEFT JOIN patient_insurers ins
+    ON ins.id = emr_ins.patient_insurer_id
+
+LEFT JOIN vw_masterdata_company_partners part
+    ON part.id = ins.company_partner_id
+
+-- BARU: Unit
+LEFT JOIN vw_masterdata_units unit_ref
+    ON unit_ref.id = emr.unit_id
+
+-- BARU: DPJP — join ke tabel per service type, lalu resolve ke employee name
+LEFT JOIN outpatients op
+    ON op.emr_episode_id = emr.id
+    AND op.deleted_at IS NULL
+
+LEFT JOIN inpatients inp
+    ON inp.emr_episode_id = emr.id
+    AND inp.deleted_at IS NULL
+
+LEFT JOIN igd_first_doctor igd_doc
+    ON igd_doc.emr_episode_id = emr.id
+
+LEFT JOIN vw_masterdata_employees dpjp_emp
+    ON dpjp_emp.id = COALESCE(
+        op.doctor_id,
+        inp.assigned_doctor_id,
+        CASE WHEN emr.register_no LIKE 'AER/%' THEN igd_doc.doctor_id END
+    )
+
+WHERE
+    inv.created_at >= {{tanggal_invoice_start}}
+    AND inv.created_at < {{tanggal_invoice_end}} + interval '1 day'
+
+ORDER BY "Tanggal" ASC;

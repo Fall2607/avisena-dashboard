@@ -1,0 +1,159 @@
+with 
+    rajal as (select emr_episode_id, treatment_date from outpatients 
+        where treatment_date::date between {{tanggal_kunjungan_start}} and {{tanggal_kunjungan_end}}),
+    ranap as (select emr_episode_id, check_out_date from inpatients 
+        where check_out_date::date between {{tanggal_kunjungan_start}} and {{tanggal_kunjungan_end}}),
+    igd as (select emr_episode_id, check_in_date from ers 
+        where check_in_date::date between {{tanggal_kunjungan_start}} and {{tanggal_kunjungan_end}}),
+    farmasi as (select emr_episode_id, created_at from prescriptions 
+        where created_at::date between {{tanggal_kunjungan_start}} and {{tanggal_kunjungan_end}} and emr_episode_id in (select id from emr_episodes where register_no ilike 'PCY/%')),
+    medsup as (select emr_episode_id, plan_date_time from medical_supports 
+        where plan_date_time::date between {{tanggal_kunjungan_start}} and {{tanggal_kunjungan_end}} and emr_episode_id in (select id from emr_episodes where register_no ilike 'MCS/%')),
+    bedah as (select emr_episode_id, plan_date from surgeries 
+        where plan_date::date between {{tanggal_kunjungan_start}} and {{tanggal_kunjungan_end}} and emr_episode_id in (select id from emr_episodes where register_no ilike 'SRU/%')),
+    eligible_episodes as (
+        select emr_episode_id from rajal
+        union select emr_episode_id from ranap
+        union select emr_episode_id from igd
+        union select emr_episode_id from farmasi
+        union select emr_episode_id from medsup
+        union select emr_episode_id from bedah
+    ),
+    payment_summary as (
+        select
+            cp.emr_episode_id,
+            sum(case when cp.type = '15' then cp.amount else 0 end) as bca,
+            sum(case when cp.type = '20' then cp.amount else 0 end) as bni,
+            sum(case when cp.type in ('16','17') then cp.amount else 0 end) as bsi,
+            sum(case when cp.type in ('11','12','13','14') then cp.amount else 0 end) as mandiri,
+            sum(case when cp.type in ('18','19') then cp.amount else 0 end) as nagari,
+            sum(case when cp.type = '9' then cp.amount else 0 end) as cash
+        from customer_payments cp
+        where cp.deleted_at is null
+          and cp.emr_episode_id in (select emr_episode_id from eligible_episodes)
+        group by cp.emr_episode_id
+    )
+select
+    invoices.created_at "Tanggal Invoice",
+    case
+        when emr.register_no like 'OUT/%' then rajal.treatment_date
+        when emr.register_no like 'INP/%' then ranap.check_out_date
+        when emr.register_no like 'AER/%' then igd.check_in_date
+        when emr.register_no like 'MCS/%' then medsup.plan_date_time
+        when emr.register_no like 'PCY/%' then farmasi.created_at
+        when emr.register_no like 'SRU/%' then bedah.plan_date
+    end "Tanggal Kunjungan",
+    case
+        when emr.register_no like 'OUT/%' then 'Rawat Jalan'
+        when emr.register_no like 'INP/%' then 'Rawat Inap'
+        when emr.register_no like 'AER/%' then 'IGD'
+        when emr.register_no like 'MCS/%' then 'Penunjang Medis'
+        when emr.register_no like 'PCY/%' then 'Farmasi'
+        when emr.register_no like 'SRU/%' then 'Bedah'
+    end "Service",
+    invoices.cashier_name "Nama Kasir",
+    emr.register_no "No Registrasi",
+    p.full_name "Nama Pasien",
+    p.mr_no "NRM",
+    coalesce(part.company_name, 'Umum/Pribadi') "Guarantor",
+    case
+        when emr.register_no like 'INP/%' then 0
+        else sum(d_act.price) 
+    end "Tindakan",
+    coalesce(sum(d_it.price), 0) "Item",
+    case
+        when emr.register_no like 'INP/%' then coalesce(sum(d_room.price),0) + coalesce(sum(d_gizi.price),0) + coalesce(sum(d_act.price),0)
+        else 0
+    end "Rawat Inap",
+    coalesce(sum(d_ms.price), 0) "Lab/Rad",
+    coalesce(sum(d_sru.price),0) + coalesce(sum(d_densus.price), 0) "Densus",
+    coalesce(sum(d_sf.cover_amount), 0) "Fee Ranap",
+    coalesce(max(ps.bca), 0) "BCA",
+    coalesce(max(ps.bni), 0) "BNI",
+    coalesce(max(ps.bsi), 0) "BSI",
+    coalesce(max(ps.mandiri), 0) "MANDIRI",
+    coalesce(max(ps.nagari), 0) "NAGARI",
+    coalesce(max(ps.cash), 0) "Cash",
+    invoices.discount_amount + sum(inv_d.discount_amount) "Discount",
+    (invoices.sub_total + invoices.service_fee_amount - invoices.total - invoices.deposit_amount - invoices.discount_amount - sum(inv_d.discount_amount)) "Total Cover (Piutang)",
+    invoices.sub_total + invoices.service_fee_amount "Total Tarif RS"
+from
+    emr_episodes emr
+join
+    patients p
+    on p.id = emr.patient_id and p.deleted_at is null
+join
+    invoices
+    on invoices.emr_episode_id = emr.id and invoices.deleted_at is null and invoices.status = 'PAID'
+join eligible_episodes ee_filter on ee_filter.emr_episode_id = emr.id
+left join rajal on rajal.emr_episode_id = invoices.emr_episode_id
+left join ranap on ranap.emr_episode_id = invoices.emr_episode_id
+left join igd on igd.emr_episode_id = invoices.emr_episode_id
+left join farmasi on farmasi.emr_episode_id = invoices.emr_episode_id
+left join medsup on medsup.emr_episode_id = invoices.emr_episode_id
+left join bedah on bedah.emr_episode_id = invoices.emr_episode_id
+join
+    invoice_details inv_d
+    on inv_d.invoice_id = invoices.id
+left join
+    invoice_details d_it
+    on d_it.id = inv_d.id and d_it.category in ('item', 'surgeryItem')
+left join
+    invoice_details d_ms
+    on d_ms.id = inv_d.id and d_ms.category = 'medicalSupport'
+left join
+    invoice_details d_act
+    on d_act.id = inv_d.id and d_act.category = 'action' and d_act.name <> 'Makan (Gizi)' and (d_act.unit_id <> 'a34bba35-2f7a-47fb-a139-03103f33a3df' or d_act.unit_id is null)
+left join
+    invoice_details d_gizi
+    on d_gizi.id = inv_d.id and d_gizi.category = 'action' and d_gizi.name = 'Makan (Gizi)'
+left join
+    invoice_details d_densus
+    on d_densus.id = inv_d.id and d_densus.category = 'action' and d_densus.name <> 'Makan (Gizi)' and d_densus.unit_id = 'a34bba35-2f7a-47fb-a139-03103f33a3df'
+left join
+    invoice_details d_sru
+    on d_sru.id = inv_d.id and d_sru.category = 'surgery'
+left join
+    invoice_details d_room
+    on d_room.id = inv_d.id and d_room.category = 'room'
+left join
+    invoice_details d_sf
+    on d_sf.id = inv_d.id and d_sf.category = 'serviceFee'
+left join
+    vw_emr_insurers emr_ins
+    on emr_ins.emr_episode_id = emr.id
+left join
+    patient_insurers ins
+    on ins.id = emr_ins.patient_insurer_id
+left join
+    vw_masterdata_company_partners part
+    on part.id = ins.company_partner_id
+left join payment_summary ps on ps.emr_episode_id = emr.id
+where
+    emr.deleted_at is null
+    and emr.status <> 'CANCELED'
+group by
+    emr.id,
+    "Tanggal Invoice",
+    "Tanggal Kunjungan",
+    "Service",
+    "Nama Kasir",
+    "No Registrasi",
+    "Nama Pasien",
+    "NRM",
+    "Guarantor",
+    invoices.discount_amount,
+    invoices.total,
+    invoices.deposit_amount,
+    "Total Tarif RS"
+having
+    case
+        when emr.register_no like 'OUT/%' then rajal.treatment_date
+        when emr.register_no like 'INP/%' then ranap.check_out_date
+        when emr.register_no like 'AER/%' then igd.check_in_date
+        when emr.register_no like 'MCS/%' then medsup.plan_date_time
+        when emr.register_no like 'PCY/%' then farmasi.created_at
+        when emr.register_no like 'SRU/%' then bedah.plan_date
+    end is not null
+order by
+    "Tanggal Kunjungan" asc
